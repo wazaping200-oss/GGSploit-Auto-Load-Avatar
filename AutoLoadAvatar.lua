@@ -1,32 +1,75 @@
--- Luau | Roblox client | Auto-Load Saved Avatar + Head Invisible + Hair at Head Position
+-- Luau | Roblox client | Auto-Load Saved Avatar + Head Invisible + GGSploit Config
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
+local AssetService = game:GetService("AssetService")
 
 local player = Players.LocalPlayer
 local SAVE_FILE = "AvatarTool_saved.json"
+local CONFIG_FOLDER = "GGSploitConfigs"
+local GGSPLOIT_CONFIG_NAME = "default" -- Cambia aquí si guardaste con otro nombre
 
+local EMOTES = {
+	{ name = "Headless", id = 118305672904748 },
+	{ name = "Korblox", id = 76878074357829 },
+	{ name = "Invisible", id = 110348711077449 },
+}
+
+local BUNDLES = {
+	{ name = "Levitation animation pack", id = 79 },
+	{ name = "Zombie animation pack", id = 80 },
+	{ name = "Ninja animation pack", id = 75 },
+}
+
+local emoteState = {}
+local bundleCache = {}
+local originals = {}
+local activeBundle = nil
+
+-- ===== FS HELPERS =====
 local function fs_available()
 	return type(readfile) == "function"
 end
 
-local function load_snapshot_from_file()
+local function load_json_file(path)
 	if not fs_available() then return nil, "readfile no disponible" end
-	if type(isfile) == "function" and not isfile(SAVE_FILE) then
-		return nil, "no existe " .. SAVE_FILE
+	if type(isfile) == "function" and not isfile(path) then
+		return nil, "no existe " .. path
 	end
-	local ok, raw = pcall(function() return readfile(SAVE_FILE) end)
+	local ok, raw = pcall(function() return readfile(path) end)
 	if not ok or not raw then return nil, "readfile falló: " .. tostring(raw) end
 	local ok2, data = pcall(function() return HttpService:JSONDecode(raw) end)
 	if not ok2 or type(data) ~= "table" then return nil, "JSONDecode falló" end
 	return data
 end
 
-local function get_character()
+local function get_character(wait_for_ready)
 	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	return character, humanoid
+	if wait_for_ready then
+		local start = os.clock()
+		while not character or not character.Parent do
+			if os.clock() - start > 10 then return nil, nil, nil end
+			task.wait(0.1)
+			character = player.Character
+		end
+	end
+	if not character then return nil, nil, nil end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if wait_for_ready and not humanoid then
+		humanoid = character:WaitForChild("Humanoid", 10)
+	end
+	if not humanoid or humanoid.Health <= 0 then return nil, nil, nil end
+
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if wait_for_ready and not animator then
+		animator = humanoid:WaitForChild("Animator", 10)
+	end
+	if not animator then return nil, nil, nil end
+
+	return character, humanoid, animator
 end
 
+-- ===== AVATAR HELPERS =====
 local function table_to_humanoid_desc(data)
 	local desc = Instance.new("HumanoidDescription")
 	if type(data) ~= "table" then return desc end
@@ -108,7 +151,6 @@ local function strip_equipped(character)
 	end
 end
 
--- Hace la Head invisible e intangible SIN destruirla
 local function make_head_invisible()
 	local character = player.Character
 	if not character then return end
@@ -142,7 +184,6 @@ local function make_head_invisible()
 	end)
 end
 
--- Coloca el pelo/accesorios de cabeza exactamente en la posición de la Head
 local function align_hair_to_head()
 	local character = player.Character
 	if not character then return end
@@ -155,46 +196,34 @@ local function align_hair_to_head()
 			if handle and handle:IsA("BasePart") then
 				local weld = handle:FindFirstChild("AccessoryWeld")
 				if weld and weld:IsA("Weld") and weld.Part1 == head then
-					-- Hacemos que el Handle coincida con el CFrame de la Head
-					-- (respetando el AttachmentPoint si existe para no romper el offset del pelo)
 					local offset = CFrame.new()
 					if acc:IsA("Accoutrement") and acc.AttachmentPoint then
-						-- AttachmentPoint se aplica desde la Head
 						offset = acc.AttachmentPoint:Inverse()
 					end
-					-- Posición: centro de la Head
 					local targetCFrame = head.CFrame * offset
-					-- Recalculamos el weld para que Handle quede exactamente ahí
 					local rel = head.CFrame:Inverse() * targetCFrame
 					weld.C0 = rel
 					weld.C1 = CFrame.new()
 					handle.CFrame = targetCFrame
-				else
-					-- Si no es un accesorio soldado a Head, lo ignoramos
 				end
 			end
 		end
 	end
 end
 
-local function restore_from_serialized(data)
+local function restore_avatar_from_serialized(data)
 	if type(data) ~= "table" then return false, "datos inválidos" end
-	local character, humanoid = get_character()
+	local character, humanoid = get_character(true)
 	if not character or not humanoid then return false, "no character/humanoid yet" end
 
-	-- 1) Ocultar e intangibilizar la Head (sin destruirla)
 	make_head_invisible()
-
-	-- 2) Limpiar lo equipado actual
 	strip_equipped(character)
 
-	-- 3) Aplicar HumanoidDescription guardada
 	if type(data.desc) == "table" then
 		local hd = table_to_humanoid_desc(data.desc)
 		pcall(function() humanoid:ApplyDescription(hd) end)
 	end
 
-	-- 4) BodyColors, ropa, meshes...
 	if type(data.body) == "table" then
 		local bc = Instance.new("BodyColors")
 		bc.HeadColor = BrickColor.new(data.body.head or "Medium stone grey")
@@ -235,7 +264,6 @@ local function restore_from_serialized(data)
 		end
 	end
 
-	-- 5) Añadir accesorios (pelo, sombreros...)
 	for _, a in ipairs(data.accessories or {}) do
 		local acc = Instance.new(a.class == "Hat" and "Hat" or "Accessory")
 		acc.Name = a.name or "Accessory"
@@ -252,35 +280,223 @@ local function restore_from_serialized(data)
 		task.delay(0.3, fix_accessory, acc, character)
 	end
 
-	-- 6) Re-ocultar la cabeza y alinear el pelo a la posición de la Head
 	task.wait(0.3)
 	make_head_invisible()
 	task.wait(0.1)
 	align_hair_to_head()
 
-	return true, "Avatar guardado aplicado, cabeza invisible y pelo alineado con la Head"
+	return true, "Avatar guardado aplicado"
 end
 
-local function auto_load_saved_avatar()
-	if not fs_available() then
-		warn("[AutoLoad] readfile no disponible")
+-- ===== GGSploit BUNDLE/EMOTE HELPERS =====
+local function loadObjects(assetId)
+	local ok, objects = pcall(function()
+		return game:GetObjects("rbxassetid://" .. assetId)
+	end)
+	if ok and objects and objects[1] then return objects end
+	return nil
+end
+
+local function collectAnimations(root)
+	local found = root:GetDescendants()
+	table.insert(found, root)
+	local animations = {}
+	for _, obj in ipairs(found) do
+		if obj:IsA("Animation") then table.insert(animations, obj) end
+	end
+	return animations
+end
+
+local function stopEmote(index)
+	local state = emoteState[index]
+	if state then
+		state.token = (state.token or 0) + 1
+		if state.track then
+			pcall(function() state.track:Stop(0.2); state.track:Destroy() end)
+		end
+	end
+	emoteState[index] = nil
+end
+
+local function startEmote(index, silent)
+	local emote = EMOTES[index]
+	if not emote then return end
+	stopEmote(index)
+
+	local state = { token = 1, track = nil }
+	emoteState[index] = state
+
+	local animationId = nil
+	local objects = loadObjects(emote.id)
+	if objects then
+		for _, root in ipairs(objects) do
+			local animation = collectAnimations(root)[1]
+			if animation and not animationId then animationId = animation.AnimationId end
+			root:Destroy()
+		end
+	end
+	if emoteState[index] ~= state or not animationId then return end
+
+	local character, humanoid, animator = get_character(true)
+	if not character or emoteState[index] ~= state then return end
+
+	local animation = Instance.new("Animation")
+	animation.AnimationId = animationId
+	local ok, track = pcall(function() return animator:LoadAnimation(animation) end)
+	animation:Destroy()
+	if not ok or emoteState[index] ~= state then
+		pcall(function() if track then track:Destroy() end end)
 		return
 	end
-	local data, err = load_snapshot_from_file()
-	if not data then
-		warn("[AutoLoad] No se pudo cargar: " .. tostring(err))
-		return
+
+	state.track = track
+	track.Priority = Enum.AnimationPriority.Action4
+	track.Looped = true
+
+	local start = os.clock()
+	while track.Length == 0 and os.clock() - start < 5 do
+		task.wait(0.1)
+		if emoteState[index] ~= state then return end
+	end
+	if track.Length == 0 then return end
+
+	track:Play(0.2, 1)
+end
+
+local function fetchBundle(bundleId)
+	if bundleCache[bundleId] then return bundleCache[bundleId] end
+	local ok, details = pcall(function() return AssetService:GetBundleDetailsAsync(bundleId) end)
+	if not ok then return nil end
+
+	local list = {}
+	for _, item in ipairs(details.Items) do
+		if item.Type == "Asset" then
+			local objects = loadObjects(item.Id)
+			if objects then
+				for _, root in ipairs(objects) do
+					for _, animation in ipairs(collectAnimations(root)) do
+						if animation.Parent then
+							table.insert(list, {
+								slot = animation.Parent.Name:lower(),
+								name = animation.Name,
+								id = animation.AnimationId,
+							})
+						end
+					end
+					root:Destroy()
+				end
+			end
+		end
+	end
+
+	if #list == 0 then return nil end
+	bundleCache[bundleId] = list
+	return list
+end
+
+local function refreshAnimate(character, humanoid, animator)
+	local animate = character:FindFirstChild("Animate")
+	if not animate then return end
+	animate.Disabled = true
+
+	local ours = {}
+	for _, state in pairs(emoteState) do
+		if state.track then ours[state.track] = true end
+	end
+	for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+		if not ours[track] then track:Stop(0) end
+	end
+
+	task.wait()
+	animate.Disabled = false
+	humanoid:ChangeState(Enum.HumanoidStateType.Landed)
+end
+
+local function restoreOriginals()
+	for animation, id in pairs(originals) do
+		if animation.Parent then animation.AnimationId = id end
+	end
+	table.clear(originals)
+end
+
+local function applyBundleToCharacter(index, list, character, humanoid, animator)
+	table.clear(originals)
+	local changed = 0
+	local animate = character:FindFirstChild("Animate")
+	if not animate then return 0, "Este juego no usa Animate" end
+
+	for _, entry in ipairs(list) do
+		local folder = animate:FindFirstChild(entry.slot)
+		local target = folder and (folder:FindFirstChild(entry.name) or folder:FindFirstChildOfClass("Animation"))
+		if target and target:IsA("Animation") then
+			if originals[target] == nil then originals[target] = target.AnimationId end
+			target.AnimationId = entry.id
+			changed = changed + 1
+		end
+	end
+
+	if changed > 0 then
+		refreshAnimate(character, humanoid, animator)
+		return changed, nil
+	end
+	return 0, "Animate no es compatible"
+end
+
+local function applyGGSploitConfig(data)
+	if type(data) ~= "table" then return false, "config inválida" end
+
+	local character, humanoid, animator = get_character(true)
+	if not character then return false, "no character" end
+
+	for index in ipairs(EMOTES) do stopEmote(index) end
+	restoreOriginals()
+	activeBundle = nil
+
+	local targetBundleIndex = type(data.bundle) == "number" and BUNDLES[data.bundle] and data.bundle or nil
+	if targetBundleIndex then
+		local list = fetchBundle(BUNDLES[targetBundleIndex].id)
+		if list then
+			local changed = applyBundleToCharacter(targetBundleIndex, list, character, humanoid, animator)
+			if changed > 0 then activeBundle = targetBundleIndex end
+		end
+	end
+
+	if type(data.emotes) == "table" then
+		for _, emoteIndex in ipairs(data.emotes) do
+			if type(emoteIndex) == "number" and EMOTES[emoteIndex] then
+				task.spawn(function() startEmote(emoteIndex, true) end)
+			end
+		end
+	end
+
+	return true, "Config GGSploit cargada"
+end
+
+-- ===== MAIN AUTO-LOAD =====
+local function load_all()
+	local avatarData, avatarErr = load_json_file(SAVE_FILE)
+	if not avatarData then
+		warn("[AutoLoad] Avatar: " .. tostring(avatarErr))
+	end
+
+	local configPath = CONFIG_FOLDER .. "/" .. GGSPLOIT_CONFIG_NAME .. ".json"
+	local configData, configErr = load_json_file(configPath)
+	if not configData then
+		warn("[AutoLoad] GGSploit config: " .. tostring(configErr))
 	end
 
 	local function try_apply()
-		local character, humanoid = get_character()
+		local character, humanoid = get_character(false)
 		if not character or not humanoid then return false end
 		if humanoid.Health <= 0 then return false end
-		local ok, msg = restore_from_serialized(data)
-		if ok then
-			warn("[AutoLoad] " .. tostring(msg))
-		else
-			warn("[AutoLoad] Falló: " .. tostring(msg))
+
+		if avatarData then
+			local ok, msg = restore_avatar_from_serialized(avatarData)
+			warn("[AutoLoad] Avatar: " .. tostring(msg))
+		end
+		if configData then
+			local ok, msg = applyGGSploitConfig(configData)
+			warn("[AutoLoad] GGSploit: " .. tostring(msg))
 		end
 		return true
 	end
@@ -298,4 +514,4 @@ local function auto_load_saved_avatar()
 	end)
 end
 
-auto_load_saved_avatar()
+load_all()
